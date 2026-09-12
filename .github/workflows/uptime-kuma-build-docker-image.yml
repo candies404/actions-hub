@@ -92,10 +92,10 @@ jobs:
           ref: ${{ needs.Check-Update.outputs.current_sha }}
 
       - name: 设置 Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: 登录 Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -103,17 +103,24 @@ jobs:
       - name: 创建 Dockerfile
         run: |
           cat <<EOF > uptime-kuma/Dockerfile
-          FROM node:20-alpine AS builder
+          FROM node:26-trixie-slim AS builder
           WORKDIR /app
           COPY package*.json ./
-          # 使用精确版本安装并抑制警告
-          RUN npm ci --legacy-peer-deps --no-audit --no-fund --prefer-offline
+          
+          RUN npm ci \
+              --legacy-peer-deps \
+              --no-audit \
+              --no-fund \
+              --prefer-offline
+          
           COPY . .
           RUN npm run build
-          # 严格生产环境依赖修剪
-          RUN npm prune --production --no-audit --no-fund
-          FROM node:20-alpine
+          
+          # 删除开发依赖
+          RUN npm prune --omit=dev --no-audit --no-fund
+          FROM node:26-trixie-slim
           WORKDIR /app
+          
           COPY --from=builder /app/dist ./dist
           COPY --from=builder /app/server ./server
           COPY --from=builder /app/node_modules ./node_modules
@@ -121,8 +128,10 @@ jobs:
           COPY --from=builder /app/src ./src
           COPY --from=builder /app/db ./db
           COPY --from=builder /app/extra ./extra
+          
           EXPOSE 3001
-          CMD ["node", "server/server.js"]
+          
+          CMD ["node", "--import=tsx", "server/server.js"]
           EOF
 
       - name: 构建并上传镜像
