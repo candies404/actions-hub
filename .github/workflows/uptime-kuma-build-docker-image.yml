@@ -1,10 +1,13 @@
 name: uptime-kuma 构建并推送镜像
 
 on:
-  #  schedule:
-  #    - cron: '0 0 * * *' # 每天的凌晨 0:00 执行一次，即中国早上8点
-  workflow_dispatch: # 手动触发
-  
+  workflow_dispatch:
+  # schedule:
+  #   - cron: '0 0 * * *' # 北京时间每天 08:00
+
+permissions:
+  contents: read
+
 jobs:
   Check-Update:
     name: 检查更新
@@ -12,6 +15,7 @@ jobs:
     outputs:
       repo_updated: ${{ steps.check_docker_hub.outputs.repo_updated }}
       current_sha: ${{ steps.check_docker_hub.outputs.current_sha }}
+      image_tag: ${{ steps.check_docker_hub.outputs.image_tag }}
       last_commit_msg: ${{ steps.check_docker_hub.outputs.last_commit_msg }}
       last_commit_author: ${{ steps.check_docker_hub.outputs.last_commit_author }}
       last_commit_date: ${{ steps.check_docker_hub.outputs.last_commit_date }}
@@ -21,68 +25,61 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: louislam/uptime-kuma
+          ref: master
           path: uptime-kuma
           fetch-depth: 0
+          persist-credentials: false
 
       - name: 检查 Docker Hub 最新镜像
         id: check_docker_hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        working-directory: uptime-kuma
         run: |
-          cd uptime-kuma
+          set -euo pipefail
+
           CURRENT_SHA=$(git rev-parse HEAD)
-          # 明确指定短SHA为7位
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
           COMMIT_DATE=$(git log -1 --format=%cs)
           EXPECTED_TAG="${COMMIT_DATE}-${SHORT_SHA}"
-          
+
           echo "正在检查标签: $EXPECTED_TAG"
-          TAG_EXISTS=$(curl -sf "https://hub.docker.com/v2/repositories/${{ secrets.DOCKERHUB_USERNAME }}/uptime-kuma/tags/$EXPECTED_TAG/" | jq -r '.name')
-          
-          if [ -z "$TAG_EXISTS" ]; then
-            echo "抱歉，没有找到标签 $EXPECTED_TAG"
-          else
-            echo "Docker Hub返回的标签是: $TAG_EXISTS"
-          fi
 
+          HTTP_STATUS=$(curl -sS -L \
+            --retry 3 \
+            --connect-timeout 20 \
+            --max-time 60 \
+            -o /dev/null \
+            -w '%{http_code}' \
+            "https://hub.docker.com/v2/repositories/${DOCKERHUB_USERNAME}/uptime-kuma/tags/${EXPECTED_TAG}/")
 
-          if [[ "$TAG_EXISTS" == "$EXPECTED_TAG" ]]; then
-            echo "repo_updated=false" >> $GITHUB_OUTPUT
-            echo "current_sha=$CURRENT_SHA" >> $GITHUB_OUTPUT
-            echo "已存在匹配标签，跳过构建"
-          else
-            echo "repo_updated=true" >> $GITHUB_OUTPUT
-            echo "current_sha=$CURRENT_SHA" >> $GITHUB_OUTPUT
-            LAST_COMMIT_MSG=$(git log -1 --pretty=format:"%s")
-            LAST_COMMIT_AUTHOR=$(git log -1 --pretty=format:"%an")
-            LAST_COMMIT_DATE=$(TZ='Asia/Shanghai' date -d "@$(git log -1 --format=%ct)" '+%Y-%m-%d %H:%M:%S')
-            echo "last_commit_msg=$LAST_COMMIT_MSG" >> $GITHUB_OUTPUT
-            echo "last_commit_author=$LAST_COMMIT_AUTHOR" >> $GITHUB_OUTPUT
-            echo "last_commit_date=$LAST_COMMIT_DATE" >> $GITHUB_OUTPUT
-            echo "未找到匹配标签，触发构建"
-          fi
+          case "$HTTP_STATUS" in
+            200)
+              echo "repo_updated=false" >> "$GITHUB_OUTPUT"
+              echo "已存在匹配标签，跳过构建"
+              ;;
+            404)
+              echo "repo_updated=true" >> "$GITHUB_OUTPUT"
+              echo "未找到匹配标签，触发构建"
+              ;;
+            *)
+              echo "::error::检查 Docker Hub 失败，HTTP 状态码: $HTTP_STATUS"
+              exit 1
+              ;;
+          esac
 
-      # - name: 获取检查时间
-      #   id: check_time
-      #   run: echo "check_time=$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')" >> $GITHUB_OUTPUT
-
-      # - name: 发送无需更新通知
-      #   if: ${{ steps.check_docker_hub.outputs.repo_updated == 'false' }}
-      #   uses: candies404/Multi-Channel-Notifier@latest
-      #   with:
-      #     wpush_key: ${{ secrets.WPUSH_KEY }}
-      #     hitokoto: 'false'
-      #     title: "uptime-kuma 镜像检查报告"
-      #     content: |
-      #       ### 🟢 镜像状态未更新
-      #       **检查时间:** ${{ steps.check_time.outputs.check_time }}
-      #       **当前状态:** Docker Hub 已存在最新版本镜像
-      #       **仓库跟踪:** [louislam/uptime-kuma](https://github.com/louislam/uptime-kuma)
+          echo "current_sha=$CURRENT_SHA" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$EXPECTED_TAG" >> "$GITHUB_OUTPUT"
+          echo "last_commit_msg=$(git log -1 --format=%s)" >> "$GITHUB_OUTPUT"
+          echo "last_commit_author=$(git log -1 --format=%an)" >> "$GITHUB_OUTPUT"
+          echo "last_commit_date=$(TZ='Asia/Shanghai' date -d "@$(git log -1 --format=%ct)" '+%Y-%m-%d %H:%M:%S')" >> "$GITHUB_OUTPUT"
 
   Build-and-Push:
     name: 构建并推送镜像
     runs-on: ubuntu-latest
     needs: Check-Update
     if: ${{ needs.Check-Update.outputs.repo_updated == 'true' }}
-    
+
     steps:
       - name: 设置指定版本仓库
         uses: actions/checkout@v7
@@ -90,6 +87,7 @@ jobs:
           repository: louislam/uptime-kuma
           path: uptime-kuma
           ref: ${{ needs.Check-Update.outputs.current_sha }}
+          persist-credentials: false
 
       - name: 设置 Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -100,27 +98,48 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # 直接挂载完整源码，不受 .dockerignore 影响。
+      # dist 会写回 runner，供后面的 Docker 构建使用。
+      - name: 编译前端产物
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/uptime-kuma:/app" \
+            -w /app \
+            node:26-trixie \
+            sh -c 'npm ci --legacy-peer-deps --no-audit --no-fund && npm run build'
+
+          test -f "$GITHUB_WORKSPACE/uptime-kuma/dist/index.html"
+
       - name: 创建 Dockerfile
         run: |
-          cat <<EOF > uptime-kuma/Dockerfile
-          FROM node:26-trixie-slim AS builder
+          cat <<'EOF' > uptime-kuma/Dockerfile
+          FROM node:26-trixie AS builder
           WORKDIR /app
-          COPY package*.json ./
-          
+
+          COPY package*.json .npmrc ./
+
           RUN npm ci \
+              --omit=dev \
               --legacy-peer-deps \
               --no-audit \
-              --no-fund \
-              --prefer-offline
-          
+              --no-fund
+
           COPY . .
-          RUN npm run build
-          
-          # 删除开发依赖
-          RUN npm prune --omit=dev --no-audit --no-fund
+          RUN test -f dist/index.html
+
           FROM node:26-trixie-slim
           WORKDIR /app
-          
+
+          ENV NODE_ENV=production \
+              UPTIME_KUMA_IS_CONTAINER=1
+
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends \
+                  ca-certificates \
+                  iputils-ping \
+                  dumb-init \
+              && rm -rf /var/lib/apt/lists/*
+
           COPY --from=builder /app/dist ./dist
           COPY --from=builder /app/server ./server
           COPY --from=builder /app/node_modules ./node_modules
@@ -128,9 +147,10 @@ jobs:
           COPY --from=builder /app/src ./src
           COPY --from=builder /app/db ./db
           COPY --from=builder /app/extra ./extra
-          
+
           EXPOSE 3001
-          
+
+          ENTRYPOINT ["dumb-init", "--"]
           CMD ["node", "--import=tsx", "server/server.js"]
           EOF
 
@@ -138,27 +158,29 @@ jobs:
         id: build_push
         env:
           IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/uptime-kuma
+          IMAGE_TAG: ${{ needs.Check-Update.outputs.image_tag }}
+        working-directory: uptime-kuma
         run: |
-          cd uptime-kuma
-          # 保持与检查阶段相同的7位短SHA
-          SHORT_SHA=$(git rev-parse --short=7 HEAD)
-          COMMIT_DATE=$(git log -1 --format=%cs)
-          TAG="${COMMIT_DATE}-${SHORT_SHA}"
+          set -euo pipefail
 
-          echo "镜像标签为: $TAG"
-          docker build -t $IMAGE_NAME:$TAG -t $IMAGE_NAME:latest .
-          
-          echo "推送镜像到Docker Hub..."
-          docker push $IMAGE_NAME:$TAG
-          docker push $IMAGE_NAME:latest
-          
-          echo "IMAGE_TAG=$TAG" >> $GITHUB_ENV
+          echo "镜像标签为: $IMAGE_TAG"
+
+          docker build \
+            -f Dockerfile \
+            -t "$IMAGE_NAME:$IMAGE_TAG" \
+            -t "$IMAGE_NAME:latest" \
+            .
+
+          echo "推送镜像到 Docker Hub..."
+          docker push "$IMAGE_NAME:$IMAGE_TAG"
+          docker push "$IMAGE_NAME:latest"
+
           echo "镜像推送完成"
 
       - name: 获取构建时间
-        id: build_time
         if: always()
-        run: echo "BUILD_TIME=$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')" >> $GITHUB_ENV
+        run: |
+          echo "BUILD_TIME=$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')" >> "$GITHUB_ENV"
 
       - name: 发送构建通知
         uses: candies404/Multi-Channel-Notifier@latest
@@ -168,29 +190,10 @@ jobs:
           hitokoto: 'false'
           title: ${{ steps.build_push.outcome == 'success' && '✅ uptime-kuma 构建成功' || '❌ uptime-kuma 构建失败' }}
           content: |
-            ${{ format('{0}', 
-              steps.build_push.outcome == 'success' 
-              && format('
-              ### 🚀 新版本镜像已发布
-              **发布时间:** {0}
-              **镜像标签:** {1}
-              **提交信息:** {2}
-              **提交作者:** {3}
-              **提交时间:** {4}
-              **镜像地址:** [点击查看](https://hub.docker.com/r/{5}/uptime-kuma/tags)',
-              env.BUILD_TIME,
-              env.IMAGE_TAG, 
-              needs.Check-Update.outputs.last_commit_msg,
-              needs.Check-Update.outputs.last_commit_author,
-              needs.Check-Update.outputs.last_commit_date,
-              secrets.DOCKERHUB_USERNAME)
-              
-              || format('
-              ### 🔥 构建失败需处理
-              **失败时间:** {0}
-              **构建日志:** [查看详情]({1}/{2}/actions/runs/{3})',
-              env.BUILD_TIME,
-              github.server_url,
-              github.repository,
-              github.run_id)
-            ) }}
+            **完成时间:** ${{ env.BUILD_TIME }}
+            **镜像标签:** ${{ needs.Check-Update.outputs.image_tag }}
+            **提交信息:** ${{ needs.Check-Update.outputs.last_commit_msg }}
+            **提交作者:** ${{ needs.Check-Update.outputs.last_commit_author }}
+            **提交时间:** ${{ needs.Check-Update.outputs.last_commit_date }}
+            **构建日志:** [查看详情](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            **镜像地址:** [查看标签](https://hub.docker.com/r/${{ secrets.DOCKERHUB_USERNAME }}/uptime-kuma/tags)
